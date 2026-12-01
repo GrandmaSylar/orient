@@ -1,8 +1,21 @@
 import React, { useState, useEffect } from 'react';
 import { 
   Search, User, CreditCard, Printer, Trash2, 
-  CheckCircle, Info, RefreshCw
+  CheckCircle, Info, RefreshCw, History, RotateCcw, Edit3
 } from 'lucide-react';
+import {
+  DEFAULT_ORG_CONFIG,
+  type OrgConfig,
+  type ReceiptData,
+  amountToWords,
+  ensureReceiptHistoryTable,
+  formatDateOnly,
+  formatDateTime
+} from '../utils/receiptUtils';
+import { ensureTransactionAdjustmentsTable } from '../utils/transactionAdjustments';
+import { ReceiptPreviewModal } from './ReceiptPreviewModal';
+import { ReceiptHistoryModal, type ReceiptHistoryTransactionSummary } from './ReceiptHistoryModal';
+import { DevTransactionModal, type EditableTransaction } from './DevTransactionModal';
 
 interface Student {
   id: number;
@@ -27,9 +40,12 @@ interface Term {
 interface Transaction {
   id: number;
   receipt_number: string;
+  student_id: number;
   student_name: string;
   student_id_code: string;
+  product_id: number;
   product_name: string;
+  term_id: number;
   amount: number;
   paid_by: string;
   narration: string;
@@ -43,6 +59,8 @@ interface Transaction {
   voided_at?: string;
   term_name?: string;
   academic_year?: string;
+  print_count?: number;
+  adjustment_count?: number;
 }
 
 interface TransactionsProps {
@@ -80,6 +98,8 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [dateFilter, setDateFilter] = useState(new Date().toISOString().split('T')[0]);
+  const [allDatesFilter, setAllDatesFilter] = useState(false);
+  const [historySearch, setHistorySearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   
   // Void Modal State
@@ -88,22 +108,20 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
   const [voidReason, setVoidReason] = useState('');
   const [voiding, setVoiding] = useState(false);
 
-  // Success Modal & Receipt Preview State
-  const [showSuccessModal, setShowSuccessModal] = useState(false);
-  const [postedTxData, setPostedTxData] = useState<any | null>(null);
-  const [showPreviewModal, setShowPreviewModal] = useState(false);
-  const [receiptSize, setReceiptSize] = useState<'A5' | 'A4' | 'A6' | '80mm' | '58mm'>('A4');
-  const [receiptOrientation, setReceiptOrientation] = useState<'portrait' | 'landscape'>('portrait');
-  const [receiptFontSize, setReceiptFontSize] = useState<number>(10);
-  const [receiptFontBold, setReceiptFontBold] = useState<boolean>(true);
+  // DEV Recovery & Correction Modal State
+  const isDev = user.role === 'DEV';
+  const [showDevModal, setShowDevModal] = useState(false);
+  const [devModalMode, setDevModalMode] = useState<'unvoid' | 'edit' | 'history'>('edit');
+  const [selectedTxForDev, setSelectedTxForDev] = useState<EditableTransaction | null>(null);
 
-  const [orgConfig, setOrgConfig] = useState<any>({
-    org_name: 'CO-OPERATIVE CREDIT UNION',
-    location: 'OFFICIAL RECEIPT',
-    telephone: 'TEL: 0244757447/0207447016',
-    school_name: 'Space Academy',
-    logo_url: ''
-  });
+  // Success Modal, Receipt Preview & Generation History State
+  const [showSuccessModal, setShowSuccessModal] = useState(false);
+  const [postedTxData, setPostedTxData] = useState<ReceiptData | null>(null);
+  const [showPreviewModal, setShowPreviewModal] = useState(false);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+  const [selectedHistoryTx, setSelectedHistoryTx] = useState<ReceiptHistoryTransactionSummary | null>(null);
+
+  const [orgConfig, setOrgConfig] = useState<OrgConfig>(DEFAULT_ORG_CONFIG);
 
   useEffect(() => {
     fetchActiveProductsAndTerms();
@@ -111,7 +129,7 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
     if (activeTab === 'history') {
       fetchHistory();
     }
-  }, [activeTab, dateFilter, statusFilter]);
+  }, [activeTab, dateFilter, allDatesFilter, statusFilter]);
 
   // Debounced real-time student search trigger
   useEffect(() => {
@@ -169,22 +187,42 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
   const fetchHistory = async () => {
     setHistoryLoading(true);
     try {
+      await Promise.all([ensureReceiptHistoryTable(), ensureTransactionAdjustmentsTable()]);
       let query = `
-        SELECT t.id, t.receipt_number, t.amount, t.paid_by, t.narration, 
+        SELECT TOP 200
+               t.id, t.receipt_number, t.student_id, t.product_id, t.term_id,
+               t.amount, t.paid_by, t.narration, 
                t.student_class_snapshot, t.guardian_phone_snapshot, t.status, t.void_reason,
                t.created_at, t.voided_at, s.full_name as student_name, s.student_id as student_id_code,
                p.name as product_name, u.username, uv.username as voided_by_username,
-               atm.term_name, atm.academic_year
+               atm.term_name, atm.academic_year,
+               ISNULL(rg.print_count, 0) as print_count,
+               ISNULL(adj.adjustment_count, 0) as adjustment_count
         FROM transactions t
         JOIN students s ON t.student_id = s.id
         JOIN products p ON t.product_id = p.id
         JOIN academic_terms atm ON t.term_id = atm.id
         JOIN users u ON t.created_by = u.id
         LEFT JOIN users uv ON t.voided_by = uv.id
-        WHERE CAST(t.created_at AS DATE) = @date
+        LEFT JOIN (
+          SELECT transaction_id, COUNT(*) AS print_count
+          FROM receipt_generations
+          GROUP BY transaction_id
+        ) rg ON t.id = rg.transaction_id
+        LEFT JOIN (
+          SELECT transaction_id, COUNT(*) AS adjustment_count
+          FROM transaction_adjustments
+          GROUP BY transaction_id
+        ) adj ON t.id = adj.transaction_id
+        WHERE 1=1
       `;
       
-      const params: any[] = [{ name: 'date', value: dateFilter }];
+      const params: any[] = [];
+
+      if (!allDatesFilter) {
+        query += ' AND CAST(t.created_at AS DATE) = @date';
+        params.push({ name: 'date', value: dateFilter });
+      }
       
       if (statusFilter !== 'ALL') {
         query += ' AND t.status = @status';
@@ -228,38 +266,6 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
     }
   };
 
-  const amountToWords = (numStr: string): string => {
-    const num = parseFloat(numStr);
-    if (isNaN(num) || num < 0) return '';
-    if (num === 0) return 'Zero Ghana Cedis Only';
-
-    const ones = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen', 'Seventeen', 'Eighteen', 'Nineteen'];
-    const tens = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
-    
-    const helper = (n: number): string => {
-      if (n < 20) return ones[n];
-      if (n < 100) return tens[Math.floor(n / 10)] + (n % 10 !== 0 ? ' ' + ones[n % 10] : '');
-      if (n < 1000) return ones[Math.floor(n / 100)] + ' Hundred' + (n % 100 !== 0 ? ' and ' + helper(n % 100) : '');
-      if (n < 1000000) return helper(Math.floor(n / 1000)) + ' Thousand' + (n % 1000 !== 0 ? ' ' + helper(n % 1000) : '');
-      return helper(Math.floor(n / 1000000)) + ' Million' + (n % 1000000 !== 0 ? ' ' + helper(n % 1000000) : '');
-    };
-
-    const cediVal = Math.floor(num);
-    const pesewaVal = Math.round((num - cediVal) * 100);
-
-    let cediWords = '';
-    if (cediVal > 0) {
-      cediWords = helper(cediVal) + (cediVal === 1 ? ' Ghana Cedi' : ' Ghana Cedis');
-    }
-
-    let pesewaWords = '';
-    if (pesewaVal > 0) {
-      pesewaWords = (cediVal > 0 ? ' and ' : '') + helper(pesewaVal) + (pesewaVal === 1 ? ' Pesewa' : ' Pesewas');
-    }
-
-    return (cediWords + pesewaWords + ' Only').replace(/\s+/g, ' ').trim();
-  };
-
   const handlePostTransaction = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedStudent || !activeTerm) return;
@@ -286,6 +292,7 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
               receipt_number, student_id, product_id, term_id, amount, paid_by, narration,
               student_class_snapshot, guardian_phone_snapshot, status, created_by
             )
+            OUTPUT INSERTED.id, INSERTED.created_at
             VALUES (
               @receipt, @student, @product, @term, @amount, @paid_by, @narration,
               @class, @phone, 'POSTED', @user
@@ -306,6 +313,10 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
         });
 
         if (res.success) {
+          const insertedRow = res.recordset?.[0];
+          const insertedId = insertedRow?.id || 0;
+          const insertedCreatedAt = insertedRow?.created_at || new Date().toISOString();
+
           await window.electronAPI.invoke('db-query', {
             query: 'INSERT INTO audit_logs (user_id, action, details) VALUES (@user, \'POST_TRANSACTION\', @details)',
             params: [
@@ -316,6 +327,7 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
 
           // Set data for the print preview & success modal instead of auto-printing
           setPostedTxData({
+            transactionId: insertedId,
             receiptNo,
             studentName: selectedStudent.full_name,
             studentId: selectedStudent.student_id,
@@ -324,10 +336,15 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
             year: activeTerm.academic_year,
             amount: amtFloat,
             amountWords: amountToWords(amount),
-            date: new Date().toLocaleDateString('en-GB'),
+            paymentDate: formatDateOnly(insertedCreatedAt),
+            paymentDateTime: formatDateTime(insertedCreatedAt),
+            paymentRawAt: insertedCreatedAt,
             guardianPhone: selectedStudent.guardian_phone,
             paidBy,
-            receivedBy: user.username
+            receivedBy: user.username,
+            printedBy: user.username,
+            copyNumber: 1,
+            status: 'POSTED'
           });
 
           setShowSuccessModal(true);
@@ -390,602 +407,66 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
 
   const canVoid = (tx: Transaction) => {
     if (tx.status === 'VOIDED') return false;
-    if (user.role === 'ADMIN' || user.role === 'SUPERVISOR') return true;
+    if (user.role === 'ADMIN' || user.role === 'SUPERVISOR' || isDev) return true;
     
     const today = new Date().toISOString().split('T')[0];
     const txDate = new Date(tx.created_at).toISOString().split('T')[0];
     return txDate === today && tx.username === user.username;
   };
 
-  const generateReceiptHtml = (data: any, pageSize = 'A4', orientation = 'portrait', customFontSize = 10, isBold = true) => {
-    const isThermal = pageSize === '80mm' || pageSize === '58mm';
-    
-    let sizeStyle = 'A4 portrait';
-    let maxBoxWidth = '185mm';
-    let bodyPadding = '12mm 15mm';
-    
-    if (pageSize === 'A4') {
-      if (orientation === 'landscape') {
-        sizeStyle = 'A4 landscape';
-        maxBoxWidth = '260mm';
-        bodyPadding = '12mm 15mm';
-      } else {
-        sizeStyle = 'A4 portrait';
-        maxBoxWidth = '185mm';
-        bodyPadding = '12mm 15mm';
-      }
-    } else if (pageSize === 'A5') {
-      if (orientation === 'landscape') {
-        sizeStyle = 'A5 landscape';
-        maxBoxWidth = '185mm';
-        bodyPadding = '8mm 10mm';
-      } else {
-        sizeStyle = 'A5 portrait';
-        maxBoxWidth = '130mm';
-        bodyPadding = '8mm 10mm';
-      }
-    } else if (pageSize === 'A6') {
-      if (orientation === 'landscape') {
-        sizeStyle = 'A6 landscape';
-        maxBoxWidth = '135mm';
-        bodyPadding = '4mm 6mm';
-      } else {
-        sizeStyle = 'A6 portrait';
-        maxBoxWidth = '95mm';
-        bodyPadding = '4mm 6mm';
-      }
-    } else if (pageSize === '80mm') {
-      sizeStyle = '80mm 200mm';
-    } else if (pageSize === '58mm') {
-      sizeStyle = '58mm 180mm';
-    }
+  const openDevModal = (tx: Transaction, mode: 'unvoid' | 'edit' | 'history') => {
+    setSelectedTxForDev(tx);
+    setDevModalMode(mode);
+    setShowDevModal(true);
+  };
 
-    if (isThermal) {
-      const thermalClass = pageSize === '80mm' ? 'thermal-80' : 'thermal-58';
-      const maxThermalWidth = pageSize === '80mm' ? '74mm' : '52mm';
-      return `
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <title>Receipt</title>
-          <style>
-            @page {
-              size: ${sizeStyle};
-              margin: 0;
-            }
-            *, *:before, *:after {
-              box-sizing: border-box;
-            }
-            :root {
-              --base-font-size: ${customFontSize}pt;
-              --font-weight-normal: ${isBold ? '800' : '500'};
-              --font-weight-bold: ${isBold ? '900' : '700'};
-              --font-weight-heavy: ${isBold ? '900' : '900'};
-            }
-            html, body {
-              margin: 0;
-              padding: 0;
-              width: 100%;
-            }
-            body {
-              font-family: 'Courier New', Courier, monospace;
-              margin: 0 auto;
-              color: #000;
-              font-size: calc(var(--base-font-size) * 0.9);
-              font-weight: var(--font-weight-normal);
-              background-color: #fff;
-              box-sizing: border-box;
-              display: flex;
-              justify-content: center;
-              padding: 4mm 2mm;
-            }
-            .thermal-container {
-              width: 100%;
-              max-width: ${maxThermalWidth};
-              margin: 0 auto;
-              box-sizing: border-box;
-            }
-            .header-logo-centered {
-              text-align: center;
-              margin-bottom: 6px;
-            }
-            .thermal-header-text {
-              text-align: center;
-              margin-bottom: 8px;
-            }
-            .thermal-header-text h2 {
-              font-size: calc(var(--base-font-size) * 1.1);
-              font-weight: var(--font-weight-heavy);
-              margin: 0;
-              color: #000;
-              text-transform: uppercase;
-            }
-            .thermal-header-text p {
-              font-size: calc(var(--base-font-size) * 0.85);
-              margin: 2px 0 0 0;
-              font-weight: var(--font-weight-bold);
-              color: #000;
-            }
-            .thermal-divider {
-              border-top: 1.5px dashed #000;
-              margin: 6px 0;
-            }
-            .thermal-title {
-              text-align: center;
-              font-weight: var(--font-weight-heavy);
-              font-size: var(--base-font-size);
-              color: #000;
-              text-transform: uppercase;
-            }
-            .thermal-title-sub {
-              text-align: center;
-              font-size: calc(var(--base-font-size) * 0.9);
-              font-weight: var(--font-weight-heavy);
-              color: #000;
-              margin-top: 2px;
-            }
-            .thermal-details {
-              width: 100%;
-              border-collapse: collapse;
-              margin: 8px 0;
-            }
-            .thermal-details td {
-              padding: 2.5px 0;
-              font-size: calc(var(--base-font-size) * 0.9);
-              font-weight: var(--font-weight-normal);
-              color: #000;
-              vertical-align: top;
-            }
-            .thermal-58 .thermal-details td {
-              font-size: calc(var(--base-font-size) * 0.8);
-            }
-            .right {
-              text-align: right;
-            }
-            .bold {
-              font-weight: var(--font-weight-heavy);
-            }
-            .thermal-amount-container {
-              text-align: center;
-              padding: 8px 0;
-              margin: 6px 0;
-              border: 2px solid #000;
-            }
-            .thermal-amount-label {
-              font-size: calc(var(--base-font-size) * 0.85);
-              font-weight: var(--font-weight-bold);
-              color: #000;
-            }
-            .thermal-amount-value {
-              font-size: calc(var(--base-font-size) * 1.3);
-              font-weight: var(--font-weight-heavy);
-              color: #000;
-              margin-top: 2px;
-            }
-            .thermal-58 .thermal-amount-value {
-              font-size: calc(var(--base-font-size) * 1.15);
-            }
-            .thermal-words {
-              font-size: calc(var(--base-font-size) * 0.85);
-              text-transform: uppercase;
-              text-align: center;
-              font-weight: var(--font-weight-bold);
-              color: #000;
-              margin: 6px 0;
-              line-height: 1.3;
-            }
-            .thermal-signature-section {
-              margin-top: 26px;
-              text-align: center;
-            }
-            .thermal-sig-line {
-              border-top: 1.5px solid #000;
-              width: 140px;
-              margin: 0 auto;
-              padding-top: 4px;
-              font-size: calc(var(--base-font-size) * 0.85);
-              font-weight: var(--font-weight-bold);
-              color: #000;
-            }
-            .thermal-footer {
-              text-align: center;
-              font-size: calc(var(--base-font-size) * 0.8);
-              font-weight: var(--font-weight-normal);
-              color: #000;
-              margin-top: 18px;
-              line-height: 1.4;
-            }
-            @media print {
-              body {
-                padding: 2mm !important;
-              }
-            }
-          </style>
-        </head>
-        <body>
-          <div class="thermal-container ${thermalClass}">
-            <div class="header-logo-centered">
-              ${orgConfig.logo_url ? `<img src="${orgConfig.logo_url}" style="max-height: 50px; max-width: 60px; object-fit: contain;" />` : `
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 34px; height: 34px; color: #000;">
-                  <circle cx="12" cy="12" r="10" />
-                  <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-                  <path d="M2 12h20M12 2v20" />
-                </svg>
-              `}
-            </div>
-            
-            <div class="thermal-header-text">
-              <h2>${orgConfig.org_name}</h2>
-              <p>${orgConfig.location}</p>
-              <p>${orgConfig.telephone}</p>
-            </div>
-            
-            <div class="thermal-divider"></div>
-            
-            <div class="thermal-title">${orgConfig.school_name}</div>
-            <div class="thermal-title-sub">FEES COLLECTION RECEIPT</div>
-            
-            <div class="thermal-divider"></div>
-            
-            <table class="thermal-details">
-              <tr><td style="width: 40%; font-weight: var(--font-weight-bold);">Receipt No:</td><td class="bold right">${data.receiptNo}</td></tr>
-              <tr><td style="font-weight: var(--font-weight-bold);">Date:</td><td class="right bold">${data.date}</td></tr>
-              <tr><td style="font-weight: var(--font-weight-bold);">Student ID:</td><td class="right bold">${data.studentId}</td></tr>
-              <tr><td style="font-weight: var(--font-weight-bold);">Student Name:</td><td class="right bold">${data.studentName}</td></tr>
-              <tr><td style="font-weight: var(--font-weight-bold);">Class:</td><td class="right bold">${data.studentClass}</td></tr>
-              <tr><td style="font-weight: var(--font-weight-bold);">Term:</td><td class="right bold">${data.termName}</td></tr>
-              <tr><td style="font-weight: var(--font-weight-bold);">Academic Year:</td><td class="right bold">${data.year}</td></tr>
-              <tr><td style="font-weight: var(--font-weight-bold);">Paid By:</td><td class="right bold">${data.paidBy}</td></tr>
-            </table>
-            
-            <div class="thermal-divider"></div>
-            
-            <div class="thermal-amount-container">
-              <div class="thermal-amount-label">AMOUNT PAID</div>
-              <div class="thermal-amount-value">GHC ${data.amount.toFixed(2)}</div>
-            </div>
-            
-            <div class="thermal-words">${data.amountWords}</div>
-            
-            <div class="thermal-divider"></div>
-            
-            <table class="thermal-details">
-              <tr><td style="width: 45%; font-weight: var(--font-weight-bold);">Guardian Number:</td><td class="right bold">${data.guardianPhone || 'N/A'}</td></tr>
-              <tr><td style="font-weight: var(--font-weight-bold);">Received By:</td><td class="right bold">${data.receivedBy}</td></tr>
-            </table>
-            
-            <div class="thermal-divider"></div>
-            
-            <div class="thermal-signature-section">
-              <div class="thermal-sig-line">Cashier Signature</div>
-            </div>
-            
-            <div class="thermal-footer">
-              Thank you for choosing our Credit Union.<br>
-              Generated at: ${new Date().toLocaleTimeString()}
-            </div>
-          </div>
-        </body>
-        </html>
-      `;
-    }
+  const filteredTransactions = transactions.filter((tx) => {
+    if (!historySearch.trim()) return true;
+    const q = historySearch.toLowerCase();
+    return (
+      tx.receipt_number.toLowerCase().includes(q) ||
+      tx.student_name.toLowerCase().includes(q) ||
+      tx.student_id_code.toLowerCase().includes(q) ||
+      tx.paid_by.toLowerCase().includes(q)
+    );
+  });
 
-    // Standard Layout (A5 / A4 / A6)
-    return `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <title>Receipt</title>
-        <style>
-          @page {
-            size: ${sizeStyle};
-            margin: 0;
-          }
-          *, *:before, *:after {
-            box-sizing: border-box;
-          }
-          :root {
-            --base-font-size: ${customFontSize}pt;
-            --font-weight-normal: ${isBold ? '800' : '500'};
-            --font-weight-bold: ${isBold ? '900' : '700'};
-            --font-weight-heavy: ${isBold ? '900' : '900'};
-          }
-          html {
-            margin: 0;
-            padding: 0;
-            width: 100%;
-            height: 100%;
-          }
-          body {
-            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            margin: 0 auto;
-            padding: ${bodyPadding};
-            color: #000;
-            font-size: var(--base-font-size);
-            font-weight: var(--font-weight-normal);
-            box-sizing: border-box;
-            background-color: #fff;
-            display: flex;
-            flex-direction: column;
-            justify-content: flex-start;
-            align-items: center;
-            min-height: 100vh;
-          }
-          .receipt-box {
-            border: 2.5px solid #000;
-            border-radius: 4px;
-            padding: 14px 18px;
-            width: 100%;
-            max-width: ${maxBoxWidth};
-            margin: 0 auto;
-            display: flex;
-            flex-direction: column;
-            justify-content: flex-start;
-            box-sizing: border-box;
-            background: #ffffff;
-            position: relative;
-          }
-          .watermark {
-            position: absolute;
-            top: 55%;
-            left: 50%;
-            transform: translate(-50%, -50%) rotate(-15deg);
-            font-size: 36pt;
-            font-weight: 900;
-            color: rgba(148, 163, 184, 0.22);
-            z-index: 0;
-            white-space: nowrap;
-            pointer-events: none;
-            text-transform: uppercase;
-          }
-          .header-table {
-            width: 100%;
-            border-collapse: collapse;
-            margin-bottom: 4px;
-            z-index: 1;
-            position: relative;
-          }
-          .header-logo {
-            width: 70px;
-            vertical-align: middle;
-            text-align: center;
-          }
-          .header-text {
-            text-align: center;
-            vertical-align: middle;
-          }
-          .header-text h2 {
-            margin: 0;
-            font-size: calc(var(--base-font-size) * 1.4);
-            font-weight: var(--font-weight-heavy);
-            color: #000;
-            letter-spacing: 0.5px;
-            text-transform: uppercase;
-          }
-          .header-text p {
-            margin: 2px 0 0 0;
-            font-size: calc(var(--base-font-size) * 0.95);
-            font-weight: var(--font-weight-bold);
-            color: #000;
-          }
-          .divider {
-            border-top: 2px solid #000;
-            margin: 4px 0;
-            z-index: 1;
-            position: relative;
-          }
-          .receipt-title {
-            text-align: center;
-            font-size: calc(var(--base-font-size) * 1.2);
-            font-weight: var(--font-weight-heavy);
-            margin: 4px 0 6px 0;
-            text-transform: uppercase;
-            letter-spacing: 0.5px;
-            color: #000;
-            text-decoration: underline;
-            z-index: 1;
-            position: relative;
-          }
-          .details-grid {
-            width: 100%;
-            border-collapse: collapse;
-            margin-bottom: 8px;
-            z-index: 1;
-            position: relative;
-          }
-          .details-grid td {
-            padding: 4px 6px;
-            vertical-align: middle;
-            font-size: var(--base-font-size);
-            color: #000;
-            font-weight: var(--font-weight-normal);
-          }
-          .label {
-            font-weight: var(--font-weight-bold);
-            color: #000;
-            width: 16%;
-          }
-          .value {
-            border-bottom: 2px solid #000;
-            color: #000;
-            font-weight: var(--font-weight-bold);
-          }
-          .amount-row {
-            background-color: #f8fafc;
-            border: 2px solid #000;
-            padding: 6px 10px;
-            margin-bottom: 8px;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            font-size: calc(var(--base-font-size) * 1.2);
-            font-weight: var(--font-weight-heavy);
-            color: #000;
-            z-index: 1;
-            position: relative;
-          }
-          .signatures-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: flex-end;
-            margin-top: 14px;
-            padding-top: 4px;
-            z-index: 1;
-            position: relative;
-          }
-          .sig-box {
-            width: 180px;
-            text-align: center;
-            font-size: calc(var(--base-font-size) * 0.9);
-            font-weight: var(--font-weight-bold);
-            color: #000;
-          }
-          .sig-line {
-            border-top: 2px solid #000;
-            margin-top: 20px;
-            padding-top: 4px;
-            font-weight: var(--font-weight-bold);
-          }
-          .stamp-box {
-            width: 120px;
-            height: 46px;
-            border: 2px dashed #0284c7;
-            border-radius: 4px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            color: #0284c7;
-            font-size: calc(var(--base-font-size) * 0.9);
-            font-weight: var(--font-weight-heavy);
-            transform: rotate(-5deg);
-            opacity: 0.85;
-          }
-          .footer {
-            font-size: calc(var(--base-font-size) * 0.85);
-            color: #334155;
-            font-weight: var(--font-weight-bold);
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            border-top: 1.5px dashed #cbd5e1;
-            padding-top: 4px;
-            margin-top: 10px;
-            z-index: 1;
-            position: relative;
-          }
-          @media print {
-            @page {
-              size: ${sizeStyle};
-              margin: 0;
-            }
-            html, body {
-              width: 100% !important;
-              height: 100% !important;
-              margin: 0 auto !important;
-              padding: 0 !important;
-              display: flex !important;
-              align-items: center !important;
-              justify-content: flex-start !important;
-              -webkit-print-color-adjust: exact !important;
-              print-color-adjust: exact !important;
-            }
-            body {
-              padding: ${bodyPadding} !important;
-            }
-            .receipt-box {
-              margin: 0 auto !important;
-            }
-          }
-        </style>
-      </head>
-      <body>
-        <div class="receipt-box">
-          <div class="watermark">${orgConfig.org_name}</div>
-          
-          <table class="header-table">
-            <tr>
-              <td class="header-logo">
-                ${orgConfig.logo_url ? `<img src="${orgConfig.logo_url}" style="max-height: 52px; max-width: 62px; object-fit: contain;" />` : `
-                  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 44px; height: 44px; color: #000;">
-                    <circle cx="12" cy="12" r="10" />
-                    <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-                    <path d="M2 12h20M12 2v20" />
-                  </svg>
-                `}
-              </td>
-              <td class="header-text">
-                <h2>${orgConfig.org_name}</h2>
-                <p>${orgConfig.location}</p>
-                <p style="font-size: calc(var(--base-font-size) * 0.9); font-weight: var(--font-weight-bold); margin-top: 1px;">${orgConfig.telephone}</p>
-              </td>
-            </tr>
-          </table>
-          
-          <div class="divider"></div>
-          
-          <div class="receipt-title">${orgConfig.school_name} School Fee Payment Details</div>
-          
-          <table class="details-grid">
-            <tr>
-              <td class="label">Student No.:</td>
-              <td class="value" style="width: 35%;">${data.studentId}</td>
-              <td class="label" style="width: 15%;">Term:</td>
-              <td class="value">${data.termName}</td>
-            </tr>
-            <tr>
-              <td class="label">Name:</td>
-              <td class="value">${data.studentName}</td>
-              <td class="label">Academic Year:</td>
-              <td class="value">${data.year}</td>
-            </tr>
-            <tr>
-              <td class="label">Class:</td>
-              <td class="value" colspan="3">${data.studentClass}</td>
-            </tr>
-          </table>
-          
-          <div class="amount-row">
-            <span>Amount (Gh¢): Gh¢ ${data.amount.toFixed(2)}</span>
-            <span style="font-size: calc(var(--base-font-size) * 0.95); font-weight: var(--font-weight-heavy); color: #000;">Date of Payment: ${data.date}</span>
-          </div>
-          
-          <table class="details-grid">
-            <tr>
-              <td class="label" style="width: 18%;">Amount In Words:</td>
-              <td class="value" colspan="3" style="text-transform: uppercase;">${data.amountWords}</td>
-            </tr>
-            <tr>
-              <td class="label">Guardian Number:</td>
-              <td class="value" style="width: 32%;">${data.guardianPhone || 'N/A'}</td>
-              <td class="label" style="width: 12%;">Paid By:</td>
-              <td class="value">${data.paidBy}</td>
-            </tr>
-          </table>
-          
-          <div class="signatures-row">
-            <div class="stamp-box">
-              CREDIT UNION
-            </div>
-            
-            <div style="display: flex; gap: 24px;">
-              <div class="sig-box">
-                <p style="margin: 0; font-weight: var(--font-weight-heavy); border-bottom: 1.5px dotted #000; height: 18px;">${data.receivedBy}</p>
-                <div class="sig-line" style="margin-top: 6px;">Received By</div>
-              </div>
-              <div class="sig-box">
-                <div class="sig-line">Recipient Sign / Stamp</div>
-              </div>
-            </div>
-          </div>
-          
-          <div class="footer">
-            <span>Thank you for choosing our Credit Union.</span>
-            <span>Generated at: ${new Date().toLocaleTimeString()}</span>
-          </div>
-        </div>
-      </body>
-      </html>
-    `;
+  const openPreviewForTx = (tx: Transaction) => {
+    setPostedTxData({
+      transactionId: tx.id,
+      receiptNo: tx.receipt_number,
+      studentName: tx.student_name,
+      studentId: tx.student_id_code,
+      studentClass: tx.student_class_snapshot,
+      termName: tx.term_name || 'Reprint',
+      year: tx.academic_year || 'Original',
+      amount: tx.amount,
+      amountWords: amountToWords(tx.amount.toString()),
+      paymentDate: formatDateOnly(tx.created_at),
+      paymentDateTime: formatDateTime(tx.created_at),
+      paymentRawAt: tx.created_at,
+      guardianPhone: tx.guardian_phone_snapshot,
+      paidBy: tx.paid_by,
+      receivedBy: tx.username,
+      printedBy: user.username,
+      copyNumber: (tx.print_count ?? 0) + 1,
+      status: tx.status
+    });
+    setShowPreviewModal(true);
+  };
+
+  const openHistoryForTx = (tx: Transaction) => {
+    setSelectedHistoryTx({
+      id: tx.id,
+      receipt_number: tx.receipt_number,
+      student_name: tx.student_name,
+      student_id_code: tx.student_id_code,
+      amount: tx.amount,
+      created_at: tx.created_at,
+      cashier_username: tx.username,
+      status: tx.status
+    });
+    setShowHistoryModal(true);
   };
 
   return (
@@ -1289,34 +770,65 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
       {activeTab === 'history' && (
         <div className="panel" style={{ padding: '0', overflow: 'hidden' }}>
           <div style={{
-            padding: '20px 24px',
+            padding: '16px 24px',
             borderBottom: '1px solid var(--border-color)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: '12px',
             backgroundColor: 'var(--bg-primary)'
           }}>
-            <div style={{ display: 'flex', gap: '16px', alignItems: 'center' }}>
-              <span className="form-label" style={{ marginBottom: 0 }}>Date Filter:</span>
-              <input
-                type="date"
-                className="form-control"
-                value={dateFilter}
-                onChange={(e) => setDateFilter(e.target.value)}
-                style={{ width: '180px' }}
-              />
+            <div style={{ display: 'flex', gap: '12px', alignItems: 'center', flexWrap: 'wrap' }}>
+              <div style={{ position: 'relative' }}>
+                <input
+                  type="text"
+                  className="form-control"
+                  placeholder="Search receipt, student, depositor..."
+                  value={historySearch}
+                  onChange={(e) => setHistorySearch(e.target.value)}
+                  style={{ width: '230px', paddingLeft: '32px' }}
+                />
+                <Search
+                  size={14}
+                  style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-tertiary)' }}
+                />
+              </div>
+
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <span className="form-label" style={{ marginBottom: 0 }}>Date:</span>
+                <input
+                  type="date"
+                  className="form-control"
+                  value={dateFilter}
+                  disabled={allDatesFilter}
+                  onChange={(e) => setDateFilter(e.target.value)}
+                  style={{ width: '160px', opacity: allDatesFilter ? 0.5 : 1 }}
+                />
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-secondary)', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={allDatesFilter}
+                    onChange={(e) => setAllDatesFilter(e.target.checked)}
+                    style={{ cursor: 'pointer' }}
+                  />
+                  All Dates
+                </label>
+              </div>
               
-              <span className="form-label" style={{ marginBottom: 0 }}>Status:</span>
-              <select
-                className="form-control"
-                value={statusFilter}
-                onChange={(e) => setStatusFilter(e.target.value)}
-                style={{ width: '140px' }}
-              >
-                <option value="ALL">All Statuses</option>
-                <option value="POSTED">POSTED</option>
-                <option value="VOIDED">VOIDED</option>
-              </select>
+              <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+                <span className="form-label" style={{ marginBottom: 0 }}>Status:</span>
+                <select
+                  className="form-control"
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  style={{ width: '130px' }}
+                >
+                  <option value="ALL">All Statuses</option>
+                  <option value="POSTED">POSTED</option>
+                  <option value="VOIDED">VOIDED</option>
+                </select>
+              </div>
             </div>
             
             <button 
@@ -1334,98 +846,167 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
               <div className="skeleton skeleton-row" />
               <div className="skeleton skeleton-row" />
             </div>
-          ) : transactions.length === 0 ? (
+          ) : filteredTransactions.length === 0 ? (
             <div style={{ padding: '60px 40px', textAlign: 'center', color: 'var(--text-secondary)' }}>
               <Info size={40} style={{ color: 'var(--text-tertiary)', marginBottom: '12px' }} />
-              <h3>No Transactions Today</h3>
-              <p>Change the filter date above to inspect past receipts.</p>
+              <h3>No Matching Transactions</h3>
+              <p>Try changing the date filter, enabling &ldquo;All Dates&rdquo;, or clearing your search query.</p>
             </div>
           ) : (
             <div className="table-container" style={{ border: 'none' }}>
               <table className="custom-table" style={{ fontSize: '0.9rem' }}>
                 <thead>
                   <tr>
-                    <th>Receipt No</th>
+                    <th>Receipt No / Payment Time</th>
                     <th>Student Name</th>
                     <th>Class</th>
                     <th>Product</th>
                     <th>Paid By</th>
                     <th>Amount</th>
                     <th>Cashier</th>
+                    <th>Prints</th>
                     <th>Status</th>
                     <th style={{ textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {transactions.map((tx) => (
-                    <tr key={tx.id} style={{ opacity: tx.status === 'VOIDED' ? 0.5 : 1 }}>
-                      <td style={{ fontFamily: 'monospace', fontWeight: 'bold' }}>{tx.receipt_number}</td>
-                      <td>
-                        <strong>{tx.student_name}</strong>
-                        <br />
-                        <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', fontFamily: 'monospace' }}>
-                          {tx.student_id_code}
-                        </span>
-                      </td>
-                      <td>{tx.student_class_snapshot}</td>
-                      <td>{tx.product_name}</td>
-                      <td>{tx.paid_by}</td>
-                      <td style={{ fontWeight: 650 }}>Gh¢ {tx.amount.toFixed(2)}</td>
-                      <td>{tx.username}</td>
-                      <td>
-                        <span style={{
-                          display: 'inline-flex',
-                          padding: '2px 6px',
-                          fontSize: '0.7rem',
-                          fontWeight: 700,
-                          borderRadius: '4px',
-                          backgroundColor: tx.status === 'POSTED' ? 'var(--accent-success-light)' : 'var(--accent-danger-light)',
-                          color: tx.status === 'POSTED' ? 'var(--accent-success-hover)' : 'var(--accent-danger)'
-                        }}>
-                          {tx.status}
-                        </span>
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', gap: '8px' }}>
+                  {filteredTransactions.map((tx) => {
+                    const printCount = tx.print_count ?? 0;
+                    const isReprinted = printCount > 1;
+                    const adjCount = tx.adjustment_count ?? 0;
+                    return (
+                      <tr key={tx.id} style={{ opacity: tx.status === 'VOIDED' ? 0.72 : 1 }}>
+                        <td>
+                          <div style={{ fontFamily: 'monospace', fontWeight: 'bold' }}>{tx.receipt_number}</div>
+                          <div style={{ fontSize: '0.73rem', color: 'var(--text-secondary)', marginTop: '2px' }}>
+                            {formatDateTime(tx.created_at)}
+                          </div>
+                        </td>
+                        <td>
+                          <strong>{tx.student_name}</strong>
+                          <br />
+                          <span style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', fontFamily: 'monospace' }}>
+                            {tx.student_id_code}
+                          </span>
+                        </td>
+                        <td>{tx.student_class_snapshot}</td>
+                        <td>{tx.product_name}</td>
+                        <td>{tx.paid_by}</td>
+                        <td style={{ fontWeight: 650 }}>Gh¢ {tx.amount.toFixed(2)}</td>
+                        <td>{tx.username}</td>
+                        <td>
                           <button
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => {
-                              setPostedTxData({
-                                receiptNo: tx.receipt_number,
-                                studentName: tx.student_name,
-                                studentId: tx.student_id_code,
-                                studentClass: tx.student_class_snapshot,
-                                termName: tx.term_name || 'Reprint',
-                                year: tx.academic_year || 'Original',
-                                amount: tx.amount,
-                                amountWords: amountToWords(tx.amount.toString()),
-                                date: new Date(tx.created_at).toLocaleDateString('en-GB'),
-                                guardianPhone: tx.guardian_phone_snapshot,
-                                paidBy: tx.paid_by,
-                                receivedBy: tx.username
-                              });
-                              setShowPreviewModal(true);
+                            type="button"
+                            onClick={() => openHistoryForTx(tx)}
+                            title="View Receipt Generation History"
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: '4px',
+                              padding: '3px 8px',
+                              fontSize: '0.74rem',
+                              fontWeight: 700,
+                              borderRadius: '4px',
+                              border: isReprinted ? '1px solid #f59e0b' : '1px solid var(--border-color)',
+                              backgroundColor: isReprinted ? '#fef3c7' : printCount === 1 ? 'var(--bg-secondary)' : 'transparent',
+                              color: isReprinted ? '#92400e' : 'var(--text-secondary)',
+                              cursor: 'pointer'
                             }}
-                            title="Reprint A5"
-                            style={{ padding: '6px 8px' }}
                           >
-                            <Printer size={14} />
+                            <History size={12} /> {printCount}
                           </button>
-                          
-                          {canVoid(tx) && (
+                        </td>
+                        <td>
+                          <div style={{ display: 'flex', flexDirection: 'column', gap: '3px', alignItems: 'flex-start' }}>
+                            <span style={{
+                              display: 'inline-flex',
+                              padding: '2px 6px',
+                              fontSize: '0.7rem',
+                              fontWeight: 700,
+                              borderRadius: '4px',
+                              backgroundColor: tx.status === 'POSTED' ? 'var(--accent-success-light)' : 'var(--accent-danger-light)',
+                              color: tx.status === 'POSTED' ? 'var(--accent-success-hover)' : 'var(--accent-danger)'
+                            }}>
+                              {tx.status}
+                            </span>
+                            {adjCount > 0 && (
+                              <span
+                                onClick={() => isDev && openDevModal(tx, 'history')}
+                                title={isDev ? 'View DEV Adjustment Log' : `Adjusted ${adjCount} time(s) by DEV`}
+                                style={{
+                                  display: 'inline-flex',
+                                  padding: '1px 5px',
+                                  fontSize: '0.66rem',
+                                  fontWeight: 700,
+                                  borderRadius: '3px',
+                                  backgroundColor: '#ede9fe',
+                                  color: '#5b21b6',
+                                  cursor: isDev ? 'pointer' : 'default'
+                                }}
+                              >
+                                ADJUSTED ({adjCount})
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <div style={{ display: 'inline-flex', gap: '6px' }}>
                             <button
-                              className="btn btn-danger btn-sm"
-                              onClick={() => handleOpenVoid(tx)}
-                              title="Void Transaction"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => openHistoryForTx(tx)}
+                              title="Receipt Generation History"
                               style={{ padding: '6px 8px' }}
                             >
-                              <Trash2 size={14} />
+                              <History size={14} />
                             </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
+
+                            <button
+                              className="btn btn-secondary btn-sm"
+                              disabled={tx.status === 'VOIDED'}
+                              onClick={() => openPreviewForTx(tx)}
+                              title={tx.status === 'VOIDED' ? 'Voided transactions cannot be printed' : 'Print / Reprint Receipt'}
+                              style={{ padding: '6px 8px' }}
+                            >
+                              <Printer size={14} />
+                            </button>
+
+                            {isDev && (
+                              <button
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => openDevModal(tx, 'edit')}
+                                title="DEV: Correct / Edit Transaction"
+                                style={{ padding: '6px 8px', color: '#6d28d9', borderColor: '#ddd6fe', backgroundColor: '#f5f3ff' }}
+                              >
+                                <Edit3 size={14} />
+                              </button>
+                            )}
+
+                            {isDev && tx.status === 'VOIDED' && (
+                              <button
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => openDevModal(tx, 'unvoid')}
+                                title="DEV: Undo Void (Restore to POSTED)"
+                                style={{ padding: '6px 8px', color: '#059669', borderColor: '#a7f3d0', backgroundColor: '#ecfdf5' }}
+                              >
+                                <RotateCcw size={14} />
+                              </button>
+                            )}
+                            
+                            {canVoid(tx) && (
+                              <button
+                                className="btn btn-danger btn-sm"
+                                onClick={() => handleOpenVoid(tx)}
+                                title="Void Transaction"
+                                style={{ padding: '6px 8px' }}
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -1532,172 +1113,63 @@ export const Transactions: React.FC<TransactionsProps> = ({ user, showDialog }) 
       )}
 
       {/* RECEIPT PREVIEW MODAL */}
-      {showPreviewModal && postedTxData && (
-        <div className="modal-overlay" style={{ zIndex: 10300 }}>
-          <div className="modal-content animate-scale-in" style={{ maxWidth: '920px', width: '95%', padding: '20px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', borderBottom: '1px solid var(--border-color)', paddingBottom: '12px' }}>
-              <h3 style={{ fontSize: '1.2rem', fontWeight: 700 }}>
-                Receipt Preview ({receiptSize} {receiptSize !== '80mm' && receiptSize !== '58mm' ? receiptOrientation.charAt(0).toUpperCase() + receiptOrientation.slice(1) : ''})
-              </h3>
-              <button className="btn btn-secondary" onClick={() => setShowPreviewModal(false)} style={{ padding: '4px 8px' }}>✕</button>
-            </div>
+      <ReceiptPreviewModal
+        isOpen={showPreviewModal}
+        onClose={() => setShowPreviewModal(false)}
+        receiptData={postedTxData}
+        orgConfig={orgConfig}
+        currentUser={user}
+        boldToggleId="receipt-bold-toggle"
+        onPrintRecorded={(txId, totalPrints) => {
+          setTransactions((prev) =>
+            prev.map((item) => (item.id === txId ? { ...item, print_count: totalPrints } : item))
+          );
+        }}
+        onViewHistory={() => {
+          if (!postedTxData) return;
+          setSelectedHistoryTx({
+            id: postedTxData.transactionId,
+            receipt_number: postedTxData.receiptNo,
+            student_name: postedTxData.studentName,
+            student_id_code: postedTxData.studentId,
+            amount: postedTxData.amount,
+            created_at: postedTxData.paymentRawAt || postedTxData.paymentDateTime,
+            cashier_username: postedTxData.receivedBy,
+            status: postedTxData.status
+          });
+          setShowHistoryModal(true);
+        }}
+      />
 
-            {/* Sizing, Orientation & Font Controls */}
-            <div style={{ 
-              display: 'flex', 
-              gap: '16px', 
-              marginBottom: '16px', 
-              padding: '12px', 
-              backgroundColor: '#f8fafc', 
-              borderRadius: 'var(--radius-sm)', 
-              border: '1px solid var(--border-color)',
-              alignItems: 'center',
-              flexWrap: 'wrap'
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center' }}>
-                <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', marginRight: '8px' }}>Paper Size:</label>
-                <select
-                  value={receiptSize}
-                  onChange={(e) => {
-                    const size = e.target.value as any;
-                    setReceiptSize(size);
-                    if (size === '80mm' || size === '58mm') {
-                      setReceiptOrientation('portrait');
-                    }
-                  }}
-                  className="form-control"
-                  style={{ width: '150px', display: 'inline-block', padding: '6px 10px', height: 'auto' }}
-                >
-                  <option value="A4">A4 (Full Page)</option>
-                  <option value="A5">A5 (Standard)</option>
-                  <option value="A6">A6</option>
-                  <option value="80mm">Thermal 80mm</option>
-                  <option value="58mm">Thermal 58mm</option>
-                </select>
-              </div>
+      {/* RECEIPT GENERATION HISTORY MODAL */}
+      <ReceiptHistoryModal
+        isOpen={showHistoryModal}
+        onClose={() => setShowHistoryModal(false)}
+        transaction={selectedHistoryTx}
+        onOpenPrintPreview={() => {
+          if (!selectedHistoryTx) return;
+          const matchingTx = transactions.find((t) => t.id === selectedHistoryTx.id);
+          if (matchingTx) {
+            openPreviewForTx(matchingTx);
+          } else if (postedTxData && postedTxData.transactionId === selectedHistoryTx.id) {
+            setShowPreviewModal(true);
+          }
+        }}
+      />
 
-              {(receiptSize === 'A5' || receiptSize === 'A4' || receiptSize === 'A6') && (
-                <div style={{ display: 'flex', alignItems: 'center' }}>
-                  <label style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', marginRight: '8px' }}>Orientation:</label>
-                  <select
-                    value={receiptOrientation}
-                    onChange={(e) => setReceiptOrientation(e.target.value as any)}
-                    className="form-control"
-                    style={{ width: '120px', display: 'inline-block', padding: '6px 10px', height: 'auto' }}
-                  >
-                    <option value="portrait">Portrait</option>
-                    <option value="landscape">Landscape</option>
-                  </select>
-                </div>
-              )}
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', borderLeft: '1px solid #cbd5e1', paddingLeft: '16px' }}>
-                <span style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)' }}>Font Size (pt):</span>
-                <input
-                  type="range"
-                  min="8"
-                  max="18"
-                  value={receiptFontSize}
-                  onChange={(e) => setReceiptFontSize(parseInt(e.target.value))}
-                  style={{ width: '100px', cursor: 'pointer' }}
-                />
-                <input
-                  type="number"
-                  min="8"
-                  max="18"
-                  value={receiptFontSize}
-                  onChange={(e) => {
-                    const val = parseInt(e.target.value);
-                    if (!isNaN(val)) setReceiptFontSize(Math.min(18, Math.max(8, val)));
-                  }}
-                  className="form-control"
-                  style={{ width: '55px', padding: '4px 6px', textAlign: 'center', height: '30px', display: 'inline-block' }}
-                />
-              </div>
-
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', borderLeft: '1px solid #cbd5e1', paddingLeft: '16px' }}>
-                <input
-                  type="checkbox"
-                  id="receipt-bold-toggle"
-                  checked={receiptFontBold}
-                  onChange={(e) => setReceiptFontBold(e.target.checked)}
-                  style={{ width: '16px', height: '16px', cursor: 'pointer' }}
-                />
-                <label htmlFor="receipt-bold-toggle" style={{ fontSize: '0.85rem', fontWeight: 600, color: 'var(--text-secondary)', cursor: 'pointer', margin: 0 }}>
-                  Bold Text
-                </label>
-              </div>
-            </div>
-
-            {/* Receipt iframe preview scaled & centered */}
-            <div style={{ 
-              border: '1px solid var(--border-color)', 
-              borderRadius: 'var(--radius-sm)', 
-              backgroundColor: '#e2e8f0',
-              display: 'flex',
-              justifyContent: 'center',
-              alignItems: 'flex-start',
-              padding: '24px 16px',
-              maxHeight: '65vh',
-              overflow: 'auto'
-            }}>
-              <iframe
-                title="Receipt Preview"
-                srcDoc={generateReceiptHtml(postedTxData, receiptSize, receiptOrientation, receiptFontSize, receiptFontBold)}
-                style={{
-                  width: receiptSize === 'A5' 
-                    ? (receiptOrientation === 'landscape' ? '210mm' : '148mm')
-                    : receiptSize === 'A4'
-                    ? (receiptOrientation === 'landscape' ? '297mm' : '210mm')
-                    : receiptSize === 'A6'
-                    ? (receiptOrientation === 'landscape' ? '148mm' : '105mm')
-                    : receiptSize === '80mm'
-                    ? '80mm'
-                    : '58mm',
-                  height: receiptSize === 'A5'
-                    ? (receiptOrientation === 'landscape' ? '148mm' : '210mm')
-                    : receiptSize === 'A4'
-                    ? (receiptOrientation === 'landscape' ? '210mm' : '297mm')
-                    : receiptSize === 'A6'
-                    ? (receiptOrientation === 'landscape' ? '105mm' : '148mm')
-                    : receiptSize === '80mm'
-                    ? '180mm'
-                    : '150mm',
-                  maxWidth: '100%',
-                  border: '1px solid #cbd5e1',
-                  borderRadius: '4px',
-                  boxShadow: '0 4px 20px rgba(0, 0, 0, 0.15)',
-                  backgroundColor: 'white',
-                  display: 'block',
-                  margin: '0 auto'
-                }}
-              />
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '12px', marginTop: '16px', borderTop: '1px solid var(--border-color)', paddingTop: '16px' }}>
-              <button 
-                className="btn btn-secondary" 
-                onClick={() => setShowPreviewModal(false)}
-              >
-                Close Preview
-              </button>
-              <button 
-                className="btn btn-primary" 
-                onClick={async () => {
-                  const printHtml = generateReceiptHtml(postedTxData, receiptSize, receiptOrientation, receiptFontSize, receiptFontBold);
-                  await window.electronAPI.invoke('print-receipt', printHtml, {
-                    pageSize: receiptSize,
-                    landscape: receiptOrientation === 'landscape'
-                  });
-                }}
-                style={{ display: 'inline-flex', gap: '6px', alignItems: 'center' }}
-              >
-                <Printer size={16} /> Print Receipt
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* DEV RECOVERY & CORRECTION MODAL */}
+      <DevTransactionModal
+        isOpen={showDevModal}
+        mode={devModalMode}
+        transaction={selectedTxForDev}
+        currentUser={user}
+        onClose={() => setShowDevModal(false)}
+        onCompleted={(title, message) => {
+          setShowDevModal(false);
+          fetchHistory();
+          showDialog('success', title, message);
+        }}
+      />
     </div>
   );
 };

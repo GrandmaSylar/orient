@@ -4,6 +4,18 @@ All notable changes to the Orient Fees Tracker system are documented below in pl
 
 ---
 
+## [1.3.0] - 2026-12-01
+
+### Added & Improved
+* **Unique Receipt Numbers & Anti-Duplicate Watermarks:** Added subtle, clear receipt reference numbers (`REC-...`) and copy status badges (`ORIGINAL • COPY #1` / `REPRINT • COPY #N`) to all standard and thermal receipts, with automatic `DUPLICATE` watermarks on reprints.
+* **Distinct Payment & Generation Timestamps:** Receipts now show the exact original **Payment Date & Time** separately from the **Receipt Generated Date & Time** and the name of the user who printed it.
+* **Receipt Generation History Tracking:** Added per-transaction print history logging (`receipt_generations` table and audit logs) with a **Prints** count badge, live reprint warnings in the preview modal, and a dedicated history viewer accessible from both **Transaction History** and **Student Profiles**.
+* **DEV Transaction Recovery & Corrections:** Added `DEV`-only tools in **Transaction History & Voids** to **undo voided transactions**, **correct past transactions** (student, product, term, amount, payment date/time, depositor, narration, and snapshots), and inspect a full before/after adjustment log—all requiring a mandatory reason.
+* **Transaction Search & All-Dates Filter:** Added a search bar (by receipt number, student name, ID, or depositor) and an **All Dates** toggle to **Transaction History & Voids**.
+* **Cleaner Number Inputs:** Removed browser spinner rollers from all numeric input fields across the app.
+
+---
+
 ## [1.2.2] - 2026-11-05
 
 ### Maintenance & Production Release

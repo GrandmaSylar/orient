@@ -36,7 +36,7 @@ function App() {
   const [splashFadeOut, setSplashFadeOut] = useState(false);
 
   // Status & Version States
-  const [appVersion, setAppVersion] = useState('1.2.2');
+  const [appVersion, setAppVersion] = useState('1.3.0');
   const [dbStatus, setDbStatus] = useState<{
     status: 'Connected' | 'Disconnected' | 'Not Configured' | 'Checking';
     latency: number;
@@ -498,7 +498,7 @@ function App() {
             
             <div style={{ display: 'flex', flexDirection: 'column', flexGrow: 1 }}>
               {activeModule === 'transactions' && <Transactions user={user} showDialog={showDialog} />}
-              {activeModule === 'students' && <StudentManager showDialog={showDialog} />}
+              {activeModule === 'students' && <StudentManager user={user} showDialog={showDialog} />}
               {activeModule === 'products' && <ProductSetup showDialog={showDialog} />}
               {activeModule === 'reports' && <Reports showDialog={showDialog} />}
               {activeModule === 'onboarding' && <Onboarding user={user} showDialog={showDialog} />}
